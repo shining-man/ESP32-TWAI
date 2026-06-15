@@ -61,23 +61,63 @@ esp_err_t ESP32TWAI::begin(gpio_num_t rxPin,
   }
 
   _lastErrorFunction = DriverStatus::DRIVER_INSTALL;
+  if(_installed)
+    return ESP_ERR_INVALID_STATE;
+
   const esp_err_t err = twai_driver_install(&configGeneral, &configTiming, &configFilter);
   if(err != ESP_OK)
     return err;
 
+  _installed = true;
   _lastErrorFunction = DriverStatus::START;
   return twai_start();
 }
 
 esp_err_t ESP32TWAI::stop()
 {
-  _lastErrorFunction = DriverStatus::STOP;
-  const esp_err_t err = twai_stop();
-  if(err!=ESP_OK)
-    return err;
+  if(!_installed)
+  {
+    _lastErrorFunction = DriverStatus::STOP;
+    return ESP_ERR_INVALID_STATE;
+  }
+
+  const twai_state_t state = getState();
+
+  // twai_stop() ist nur im Zustand RUNNING erlaubt. In STOPPED oder BUS_OFF
+  // kann der Treiber direkt deinstalliert werden.
+  if(state == TWAI_STATE_RUNNING)
+  {
+    _lastErrorFunction = DriverStatus::STOP;
+    const esp_err_t err = twai_stop();
+    if(err != ESP_OK)
+      return err;
+  }
+  else if(state == TWAI_STATE_RECOVERING)
+  {
+    // Waehrend der Recovery verweigert der IDF-Treiber das Deinstallieren.
+    // Der Aufrufer muss es spaeter erneut versuchen.
+    _lastErrorFunction = DriverStatus::STOP;
+    return ESP_ERR_INVALID_STATE;
+  }
 
   _lastErrorFunction = DriverStatus::UNINSTALL;
-  return twai_driver_uninstall();
+  const esp_err_t err = twai_driver_uninstall();
+  if(err == ESP_OK)
+    _installed = false;
+
+  return err;
+}
+
+esp_err_t ESP32TWAI::start()
+{
+  _lastErrorFunction = DriverStatus::START;
+  return twai_start();
+}
+
+esp_err_t ESP32TWAI::initiateRecovery()
+{
+  _lastErrorFunction = DriverStatus::RECOVERY;
+  return twai_initiate_recovery();
 }
 
 esp_err_t ESP32TWAI::write(FrameType extd, uint32_t identifier, uint8_t length, uint8_t *buffer)
@@ -153,6 +193,16 @@ twai_status_info_t ESP32TWAI::getStatus() const
   return statusInfo;
 }
 
+twai_state_t ESP32TWAI::getState() const
+{
+  return getStatus().state;
+}
+
+bool ESP32TWAI::isRunning() const
+{
+  return getState() == TWAI_STATE_RUNNING;
+}
+
 std::string ESP32TWAI::getErrorText(esp_err_t errNo) const
 {
   auto Stringify = [](DriverStatus status)
@@ -175,6 +225,8 @@ std::string ESP32TWAI::getErrorText(esp_err_t errNo) const
         return std::string("TWAI SPEED: ");
       case DriverStatus::STATUS:
         return std::string("TWAI STATUS: ");
+      case DriverStatus::RECOVERY:
+        return std::string("TWAI RECOVERY: ");
       case DriverStatus::NONE:
       default:
         return std::string("UNKNOWN"); // No driver call executed yet.
